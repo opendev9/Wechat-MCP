@@ -1,4 +1,4 @@
-"""Explicit column mappings observed on 4.1.15 builds 270102 and 270135.
+"""Mappings observed on 4.1.15/270102,270135 and locally verified 4.2.0/270350.
 
 Source usernames and membership come from structured records. Unknown formats
 retain diagnostics rather than inferred relationships.
@@ -21,10 +21,15 @@ from .models import Contact, Conversation, Membership, SourceRef
 from .schema import SchemaDescriptor, MSG_TABLE, inspect_schema
 from .wire import parse_fields
 
-ADAPTER_VERSION = "wechat-4.1.15-270102-270135-v2"
+ADAPTER_VERSION = "wechat-4.1.15-4.2.0-270102-270135-270350-v3"
 # 270135 (auto-update, 14 Oct 2026) was accepted on evidence that every required
 # table and column is identical to 270102; see docs/compatibility.md.
-SUPPORTED_BUILDS = frozenset({"270102", "270135"})
+# Local compatibility extension: 4.2.0/270350 required mappings were checked
+# against the owner's live, WAL-aware, read-only databases on 2026-11-08.
+# Other version/build pairs remain rejected; schema and key checks still run.
+SUPPORTED_VERSION_BUILDS = frozenset({("4.1.15", "270102"), ("4.1.15", "270135"),
+                                      ("4.2.0", "270350")})
+SUPPORTED_BUILDS = frozenset(build for _, build in SUPPORTED_VERSION_BUILDS)
 INFO_PLIST = Path("/Applications/WeChat.app/Contents/Info.plist")
 CONTACT = {"id": "INTEGER", "username": "TEXT", "nick_name": "TEXT", "remark": "TEXT"}
 ROOM = {"id": "INTEGER", "username": "TEXT", "owner": "TEXT", "ext_buffer": "BLOB"}
@@ -107,7 +112,7 @@ def open_adapter(config: Config, *, build: str | None = None):
         try:
             with INFO_PLIST.open("rb") as stream:
                 info = plistlib.load(stream)
-            if info.get("CFBundleShortVersionString") != "4.1.15":
+            if (info.get("CFBundleShortVersionString"), info.get("CFBundleVersion")) not in SUPPORTED_VERSION_BUILDS:
                 raise BridgeError("unsupported_build")
             build = info.get("CFBundleVersion")
         except (OSError, plistlib.InvalidFileException):
