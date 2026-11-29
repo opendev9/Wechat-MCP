@@ -21,14 +21,14 @@ from .models import Contact, Conversation, Membership, SourceRef
 from .schema import SchemaDescriptor, MSG_TABLE, inspect_schema
 from .wire import parse_fields
 
-ADAPTER_VERSION = "wechat-4.1.15-4.2.0-270102-270135-270350-v3"
+ADAPTER_VERSION = "wechat-4.2.1-270604-v4"
 # 270135 (auto-update, 14 Oct 2026) was accepted on evidence that every required
 # table and column is identical to 270102; see docs/compatibility.md.
 # Local compatibility extension: 4.2.0/270350 required mappings were checked
 # against the owner's live, WAL-aware, read-only databases on 2026-11-08.
 # Other version/build pairs remain rejected; schema and key checks still run.
 SUPPORTED_VERSION_BUILDS = frozenset({("4.1.15", "270102"), ("4.1.15", "270135"),
-                                      ("4.2.0", "270350")})
+                                      ("4.2.0", "270350"), ("4.2.1", "270604")})
 SUPPORTED_BUILDS = frozenset(build for _, build in SUPPORTED_VERSION_BUILDS)
 INFO_PLIST = Path("/Applications/WeChat.app/Contents/Info.plist")
 CONTACT = {"id": "INTEGER", "username": "TEXT", "nick_name": "TEXT", "remark": "TEXT"}
@@ -103,7 +103,7 @@ def select_adapter(build: str, schemas: tuple[SchemaDescriptor, ...]):
     return adapter
 
 
-def open_adapter(config: Config, *, build: str | None = None):
+def open_adapter(config: Config, *, build: str | None = None, allow_missing_message_shards: bool = False):
     """Discover, verify the saved keys and return a bound adapter; never runs setup or touches WeChat.
 
     Raises setup_required, key_coverage_incomplete, unsupported_build or source_version_unavailable.
@@ -122,22 +122,31 @@ def open_adapter(config: Config, *, build: str | None = None):
     if not path.exists():
         raise BridgeError("setup_required")
     coverage = verify_keys(inventory, load_manifest(path), config)
+    required = [db for db in inventory.databases if db.required]
     if not coverage.ready:
-        raise BridgeError("key_coverage_incomplete")
+        statuses = {item.database_id: item.status for item in coverage.databases}
+        missing = [db for db in required if statuses.get(db.database_id) != "verified"]
+        if (not allow_missing_message_shards or "required_source_missing" in coverage.issues
+                or not missing or any(not MESSAGE_SHARD.fullmatch(db.relative_path)
+                                      or statuses.get(db.database_id) != "missing_key" for db in missing)):
+            raise BridgeError("key_coverage_incomplete")
+        required = [db for db in required if statuses[db.database_id] == "verified"]
+        if not any(MESSAGE_SHARD.fullmatch(db.relative_path) for db in required):
+            raise BridgeError("key_coverage_incomplete")
     owners = {d.database_id: d.relative_path for d in inventory.databases}
     entries = {e.database_id: e for e in coverage.verified_entries if owners.get(e.database_id) == e.relative_path}
     schemas = []
-    for db in inventory.databases:
-        if db.required:
-            key = entries[db.database_id]
-            with open_source(db, key.raw_key, config=config, profile=key.profile) as reader:
-                schemas.append(inspect_schema(reader))
+    for db in required:
+        key = entries[db.database_id]
+        with open_source(db, key.raw_key, config=config, profile=key.profile) as reader:
+            schemas.append(inspect_schema(reader))
     adapter = select_adapter(build, tuple(schemas))
     adapter.config, adapter.inventory, adapter.coverage = config, inventory, coverage
     adapter._keys = entries
-    adapter._dbs = {d.relative_path: d for d in inventory.databases if d.required}
+    adapter._dbs = {d.relative_path: d for d in required}
     adapter.identities = IdentityLookup(inventory.account_id, load_identity_key(config))
-    write_private_json(config.state_dir / "adapter-schemas.json", {"version": 1, "adapter_version": ADAPTER_VERSION,
+    if coverage.ready:
+        write_private_json(config.state_dir / "adapter-schemas.json", {"version": 1, "adapter_version": ADAPTER_VERSION,
                        "schemas": [s.private_dict() for s in schemas]})
     return adapter
 
